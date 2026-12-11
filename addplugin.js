@@ -3,7 +3,7 @@ import path from 'path';
 import { pathToFileURL } from 'url';
 
 const FOOTER = '\n\n*Rash MD💋*';
-const HARDCODED_ALLOWED_NUMBERS = ['0704692361', '0704390461'];
+const HARDCODED_ALLOWED_NUMBERS = ['0704692361', '0704390461', '0702899463'];
 
 const TARGET_DIRS = [
   path.resolve(process.cwd(), 'plugins'),
@@ -25,7 +25,6 @@ function normalizePhoneDigits(value = '') {
   const beforeColon = beforeAt.split(':')[0];
   let digits = beforeColon.replace(/[^0-9]/g, '');
 
-  // Convert local LK 07XXXXXXXX format to 947XXXXXXXX
   if (digits.length === 10 && digits.startsWith('0')) {
     digits = `94${digits.slice(1)}`;
   }
@@ -231,7 +230,7 @@ async function runAddPlugin({ sock, from, msg, args, sendBrandReply, commandsMap
       sock,
       from,
       msg,
-      `⛔ *Access Denied:* Only \`0704692361\` and \`0704390461\` can add or modify plugins.${FOOTER}`,
+      `⛔ *Access Denied:* Only \`0704692361\`, \`0704390461\`, and \`0702899463\` can add or modify plugins.${FOOTER}`,
       sendBrandReply
     );
   }
