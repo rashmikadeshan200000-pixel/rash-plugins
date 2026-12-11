@@ -2,11 +2,9 @@ import { downloadContentFromMessage } from '@whiskeysockets/baileys';
 
 const FOOTER = '\n\n*Rash MD💋*';
 
-// Store recent messages so deleted / view-once messages can be recovered
 const messageStore = new Map();
 const MAX_STORE_SIZE = 3000;
 
-// Prevent duplicate processing if both sock listener & plugin router fire
 const processedEventIds = new Set();
 const MAX_PROCESSED_IDS = 4000;
 
@@ -94,91 +92,53 @@ function sendCleanText(sock, from, msg, sendBrandReply, text) {
   return sock.sendMessage(from, { text }, { quoted: msg });
 }
 
-function unwrapViewOnce(content) {
-  let cur = content;
-  let guard = 0;
-  while (cur && guard < 8) {
-    guard++;
-    if (cur.viewOnceMessage?.message) {
-      cur = cur.viewOnceMessage.message;
-      continue;
-    }
-    if (cur.viewOnceMessageV2?.message) {
-      cur = cur.viewOnceMessageV2.message;
-      continue;
-    }
-    if (cur.viewOnceMessageV2Extension?.message) {
-      cur = cur.viewOnceMessageV2Extension.message;
-      continue;
-    }
-    if (cur.ephemeralMessage?.message) {
-      cur = cur.ephemeralMessage.message;
-      continue;
-    }
-    if (cur.documentWithCaptionMessage?.message) {
-      cur = cur.documentWithCaptionMessage.message;
-      continue;
-    }
-    break;
-  }
-  return cur || null;
-}
+function deepFindMediaMessage(obj, depth = 0) {
+  if (!obj || typeof obj !== 'object' || depth > 8) return null;
 
-function hasMediaDownloadFields(payload) {
-  if (!payload || typeof payload !== 'object') return false;
-  return Boolean(
-    payload.url ||
-      payload.directPath ||
-      payload.mediaKey ||
-      payload.fileEncSha256 ||
-      payload.jpegThumbnail
-  );
+  if (obj.imageMessage && typeof obj.imageMessage === 'object') {
+    return { mediaType: 'image', baileysType: 'image', payload: obj.imageMessage };
+  }
+  if (obj.videoMessage && typeof obj.videoMessage === 'object') {
+    return { mediaType: 'video', baileysType: 'video', payload: obj.videoMessage };
+  }
+  if (obj.audioMessage && typeof obj.audioMessage === 'object') {
+    return { mediaType: 'audio', baileysType: 'audio', payload: obj.audioMessage };
+  }
+  if (obj.documentMessage && typeof obj.documentMessage === 'object') {
+    return { mediaType: 'document', baileysType: 'document', payload: obj.documentMessage };
+  }
+
+  for (const val of Object.values(obj)) {
+    if (val && typeof val === 'object') {
+      const found = deepFindMediaMessage(val, depth + 1);
+      if (found) return found;
+    }
+  }
+  return null;
 }
 
 function extractMediaDescriptor(rawMsgContent) {
-  const unwrapped = unwrapViewOnce(rawMsgContent);
-  if (!unwrapped || typeof unwrapped !== 'object') return null;
+  const found = deepFindMediaMessage(rawMsgContent);
+  if (!found) return null;
 
-  if (unwrapped.imageMessage && hasMediaDownloadFields(unwrapped.imageMessage)) {
-    return {
-      mediaType: 'image',
-      baileysType: 'image',
-      payload: unwrapped.imageMessage,
-      caption: unwrapped.imageMessage.caption || '',
-      mimetype: unwrapped.imageMessage.mimetype || 'image/jpeg'
-    };
-  }
-  if (unwrapped.videoMessage && hasMediaDownloadFields(unwrapped.videoMessage)) {
-    return {
-      mediaType: 'video',
-      baileysType: 'video',
-      payload: unwrapped.videoMessage,
-      caption: unwrapped.videoMessage.caption || '',
-      mimetype: unwrapped.videoMessage.mimetype || 'video/mp4'
-    };
-  }
-  if (unwrapped.audioMessage && hasMediaDownloadFields(unwrapped.audioMessage)) {
-    return {
-      mediaType: 'audio',
-      baileysType: 'audio',
-      payload: unwrapped.audioMessage,
-      caption: '',
-      mimetype: unwrapped.audioMessage.mimetype || 'audio/mpeg',
-      ptt: Boolean(unwrapped.audioMessage.ptt)
-    };
-  }
-  if (unwrapped.documentMessage && hasMediaDownloadFields(unwrapped.documentMessage)) {
-    return {
-      mediaType: 'document',
-      baileysType: 'document',
-      payload: unwrapped.documentMessage,
-      caption: unwrapped.documentMessage.caption || '',
-      mimetype: unwrapped.documentMessage.mimetype || 'application/octet-stream',
-      fileName: unwrapped.documentMessage.fileName || 'file'
-    };
-  }
-
-  return null;
+  const p = found.payload;
+  return {
+    mediaType: found.mediaType,
+    baileysType: found.baileysType,
+    payload: p,
+    caption: p.caption || '',
+    mimetype:
+      p.mimetype ||
+      (found.mediaType === 'image'
+        ? 'image/jpeg'
+        : found.mediaType === 'video'
+          ? 'video/mp4'
+          : found.mediaType === 'audio'
+            ? 'audio/mpeg'
+            : 'application/octet-stream'),
+    ptt: Boolean(p.ptt),
+    fileName: p.fileName || 'recovered_file'
+  };
 }
 
 function hasViewOnceFlag(rawMsgContent) {
@@ -192,10 +152,72 @@ function hasViewOnceFlag(rawMsgContent) {
   ) {
     return true;
   }
-  if (rawMsgContent.imageMessage?.viewOnce) return true;
-  if (rawMsgContent.videoMessage?.viewOnce) return true;
-  if (rawMsgContent.audioMessage?.viewOnce) return true;
-  return false;
+  const found = deepFindMediaMessage(rawMsgContent);
+  return Boolean(found?.payload?.viewOnce);
+}
+
+function extractTextFromMessage(rawMsgContent, depth = 0) {
+  if (!rawMsgContent || typeof rawMsgContent !== 'object' || depth > 8) return '';
+
+  const direct =
+    rawMsgContent.conversation ||
+    rawMsgContent.extendedTextMessage?.text ||
+    rawMsgContent.imageMessage?.caption ||
+    rawMsgContent.videoMessage?.caption ||
+    rawMsgContent.documentMessage?.caption;
+
+  if (typeof direct === 'string' && direct.trim()) {
+    return direct.trim();
+  }
+
+  for (const val of Object.values(rawMsgContent)) {
+    if (val && typeof val === 'object') {
+      const nested = extractTextFromMessage(val, depth + 1);
+      if (nested) return nested;
+    }
+  }
+  return '';
+}
+
+function getQuotedMessageFromMsg(msg) {
+  const ctx =
+    msg?.message?.extendedTextMessage?.contextInfo ||
+    msg?.message?.imageMessage?.contextInfo ||
+    msg?.message?.videoMessage?.contextInfo ||
+    msg?.message?.documentMessage?.contextInfo ||
+    msg?.message?.contextInfo;
+
+  if (!ctx) return null;
+
+  if (ctx.quotedMessage) {
+    const quotedObj = {
+      key: {
+        remoteJid: msg.key?.remoteJid,
+        fromMe: false,
+        id: ctx.stanzaId,
+        participant: ctx.participant
+      },
+      message: ctx.quotedMessage
+    };
+
+    // Merge stored full message if it has richer media payload fields
+    if (ctx.stanzaId && messageStore.has(ctx.stanzaId)) {
+      const storedMsg = messageStore.get(ctx.stanzaId).msg;
+      const storedDesc = extractMediaDescriptor(storedMsg?.message);
+      const quotedDesc = extractMediaDescriptor(ctx.quotedMessage);
+      if (storedDesc && (!quotedDesc?.payload?.url && !quotedDesc?.payload?.directPath && !quotedDesc?.payload?.mediaKey)) {
+        return storedMsg;
+      }
+    }
+
+    return quotedObj;
+  }
+
+  if (ctx.stanzaId && messageStore.has(ctx.stanzaId)) {
+    return messageStore.get(ctx.stanzaId).msg;
+  }
+
+  return null;
 }
 
 async function downloadMediaToBuffer(descriptor) {
@@ -239,47 +261,6 @@ async function downloadMediaToBuffer(descriptor) {
   }
 
   throw new Error('Empty media stream');
-}
-
-function extractTextFromMessage(rawMsgContent) {
-  const unwrapped = unwrapViewOnce(rawMsgContent);
-  if (!unwrapped) return '';
-  return (
-    unwrapped.conversation ||
-    unwrapped.extendedTextMessage?.text ||
-    unwrapped.imageMessage?.caption ||
-    unwrapped.videoMessage?.caption ||
-    unwrapped.documentMessage?.caption ||
-    ''
-  ).trim();
-}
-
-function getQuotedMessageFromMsg(msg) {
-  const ctx =
-    msg?.message?.extendedTextMessage?.contextInfo ||
-    msg?.message?.imageMessage?.contextInfo ||
-    msg?.message?.videoMessage?.contextInfo ||
-    msg?.message?.contextInfo;
-
-  if (!ctx) return null;
-
-  if (ctx.stanzaId && messageStore.has(ctx.stanzaId)) {
-    return messageStore.get(ctx.stanzaId).msg;
-  }
-
-  if (ctx.quotedMessage) {
-    return {
-      key: {
-        remoteJid: msg.key?.remoteJid,
-        fromMe: false,
-        id: ctx.stanzaId,
-        participant: ctx.participant
-      },
-      message: ctx.quotedMessage
-    };
-  }
-
-  return null;
 }
 
 async function deliverMediaToTarget(sock, targetJid, descriptor, buffer, captionText = '', quotedMsg = null) {
@@ -332,9 +313,6 @@ async function deliverMediaToTarget(sock, targetJid, descriptor, buffer, caption
   );
 }
 
-/**
- * Process a deleted message target (works for both messages.upsert protocolMessage & messages.update)
- */
 async function handleDeletedTarget({ sock, chatJid, deletedId, actorJid }) {
   if (!deletedId) return;
   const dedupeKey = `del:${chatJid || ''}:${deletedId}`;
@@ -406,18 +384,15 @@ async function handleDeletedTarget({ sock, chatJid, deletedId, actorJid }) {
       });
     } else {
       await sendToOwnerInbox(sock, {
-        text: `${header}\n📝 *Deleted Message:* [Unsupported / Empty message content]${FOOTER}`,
+        text: `${header}\n📝 *Deleted Message:* [Unsupported / Empty content]${FOOTER}`,
         mentions: [senderJid]
       });
     }
   } catch {
-    // ignore anti-delete delivery error
+    // ignore anti-delete error
   }
 }
 
-/**
- * Main incoming message handler for storing messages, catching deletes & forwarding view-once
- */
 async function processIncomingVvMessage({ sock, msg }) {
   if (!msg?.message) return;
   const from = msg.key?.remoteJid;
@@ -426,7 +401,6 @@ async function processIncomingVvMessage({ sock, msg }) {
   const ownerTargets = getOwnerTargets(sock);
   const isFromOwnerInbox = ownerTargets.includes(from);
 
-  // 1. Detect protocol delete message (type 0 = REVOKE)
   const proto = msg.message.protocolMessage;
   if (proto && (Number(proto.type) === 0 || proto.type === 'REVOKE')) {
     const deletedId = proto.key?.id || proto.key?.stanzaId;
@@ -440,10 +414,8 @@ async function processIncomingVvMessage({ sock, msg }) {
     return;
   }
 
-  // 2. Store normal incoming message so if it gets deleted later we have it
   storeIncomingMessage(msg);
 
-  // 3. Auto-forward View Once media straight to owner inbox
   if (hasViewOnceFlag(msg.message) && !isFromOwnerInbox) {
     const voKey = `vo:${msg.key?.id || ''}`;
     if (markProcessed(voKey)) return;
@@ -496,15 +468,12 @@ async function processIncomingVvMessage({ sock, msg }) {
           });
         }
       } catch {
-        // ignore view-once forward error
+        // ignore view-once auto-forward error
       }
     }
   }
 }
 
-/**
- * Attach directly to Baileys socket if index.js doesn't call plugin onMessage hooks
- */
 export function attachVvListeners(sock) {
   if (!sock?.ev || sock.__vvAttached) return;
   sock.__vvAttached = true;
@@ -521,7 +490,7 @@ export function attachVvListeners(sock) {
       const chatJid = u?.key?.remoteJid;
       const isRevoke =
         u?.update?.message === null ||
-        u?.update?.messageStubType === 1 || // REVOKE stub
+        u?.update?.messageStubType === 1 ||
         u?.update?.messageStubType === 'REVOKE' ||
         Number(u?.update?.protocolMessage?.type) === 0;
 
