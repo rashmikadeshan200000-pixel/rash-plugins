@@ -1,5 +1,12 @@
 const FOOTER = '\n\n*Rash MD💋*';
 
+const DEFAULT_ENDPOINTS = [
+  process.env.YT_DOWNLOAD_API_URL || '',
+  'https://api.cobalt.tools/api/json',
+  'https://cobalt-api.kwiatekmood.pl/api/json',
+  'https://co.wuk.sh/api/json'
+].filter(Boolean);
+
 function extractYouTubeVideoId(input = '') {
   const trimmed = input.trim();
   const patterns = [
@@ -13,18 +20,21 @@ function extractYouTubeVideoId(input = '') {
   return null;
 }
 
+function decodeUnicodeText(str = '') {
+  return str
+    .replace(/\\u0026/g, '&')
+    .replace(/\\u003d/g, '=')
+    .replace(/\\"/g, '"')
+    .trim();
+}
+
 async function resolveYouTubeQuery(query) {
   const videoId = extractYouTubeVideoId(query);
-  if (videoId) {
-    return {
-      videoId,
-      title: `YouTube Video (${videoId})`,
-      watchUrl: `https://www.youtube.com/watch?v=${videoId}`
-    };
-  }
 
-  // Search via YouTube search HTML/initial data without external packages
-  const searchUrl = `https://www.youtube.com/results?search_query=${encodeURIComponent(query)}`;
+  const searchUrl = `https://www.youtube.com/results?search_query=${encodeURIComponent(
+    videoId ? videoId : query
+  )}`;
+
   const res = await fetch(searchUrl, {
     headers: {
       'User-Agent':
@@ -34,65 +44,99 @@ async function resolveYouTubeQuery(query) {
   });
 
   if (!res.ok) {
+    if (videoId) {
+      return {
+        videoId,
+        title: `YouTube Video (${videoId})`,
+        watchUrl: `https://www.youtube.com/watch?v=${videoId}`
+      };
+    }
     throw new Error(`YouTube search failed (HTTP ${res.status})`);
   }
 
   const html = await res.text();
-  const idMatch = html.match(/"videoId":"([a-zA-Z0-9_-]{11})"/);
-  if (!idMatch?.[1]) {
+  const targetId = videoId || html.match(/"videoId":"([a-zA-Z0-9_-]{11})"/)?.[1];
+
+  if (!targetId) {
     return null;
   }
 
-  const foundId = idMatch[1];
   const titleMatch = html.match(
-    new RegExp(`"videoId":"${foundId}"[^}]*?"title":\\{"runs":\\[\\{"text":"([^"]+)"`)
+    new RegExp(`"videoId":"${targetId}"[^}]*?"title":\\{"runs":\\[\\{"text":"([^"]+)"`)
   );
   const title = titleMatch?.[1]
-    ? titleMatch[1].replace(/\\u0026/g, '&').replace(/\\"/g, '"')
-    : `YouTube Video (${foundId})`;
+    ? decodeUnicodeText(titleMatch[1])
+    : `YouTube Video (${targetId})`;
 
   return {
-    videoId: foundId,
+    videoId: targetId,
     title,
-    watchUrl: `https://www.youtube.com/watch?v=${foundId}`
+    watchUrl: `https://www.youtube.com/watch?v=${targetId}`
   };
 }
 
-async function fetchMp4Buffer(watchUrl) {
-  const res = await fetch('https://api.cobalt.tools/api/json', {
+async function trySingleEndpoint(endpoint, watchUrl) {
+  const res = await fetch(endpoint, {
     method: 'POST',
     headers: {
       'Content-Type': 'application/json',
-      Accept: 'application/json'
+      Accept: 'application/json',
+      'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36'
     },
     body: JSON.stringify({
       url: watchUrl,
-      vCodec: 'h264',
-      vQuality: '480',
-      isAudioOnly: false
+      videoQuality: '480',
+      downloadMode: 'auto'
     })
   });
 
   if (!res.ok) {
-    throw new Error(`Downloader API error (HTTP ${res.status})`);
+    throw new Error(`${new URL(endpoint).hostname} returned HTTP ${res.status}`);
   }
 
   const data = await res.json();
-  const downloadUrl = data?.url || data?.picker?.[0]?.url;
+  const downloadUrl =
+    data?.url ||
+    data?.stream ||
+    data?.link ||
+    data?.picker?.[0]?.url ||
+    '';
 
-  if ((data?.status === 'stream' || data?.status === 'redirect' || data?.status === 'tunnel') && downloadUrl) {
-    const vRes = await fetch(downloadUrl);
-    if (!vRes.ok) {
-      throw new Error(`Video stream failed (HTTP ${vRes.status})`);
-    }
-    const buf = Buffer.from(await vRes.arrayBuffer());
-    if (!buf.length) {
-      throw new Error('Empty video file received');
-    }
-    return buf;
+  if (!downloadUrl) {
+    const apiErr = data?.error?.code || data?.text || 'No stream URL returned';
+    throw new Error(`${new URL(endpoint).hostname}: ${apiErr}`);
   }
 
-  throw new Error(data?.text || data?.error?.code || 'Could not fetch MP4 stream');
+  const vRes = await fetch(downloadUrl, {
+    headers: {
+      'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36'
+    }
+  });
+
+  if (!vRes.ok) {
+    throw new Error(`Video stream failed (HTTP ${vRes.status})`);
+  }
+
+  const buf = Buffer.from(await vRes.arrayBuffer());
+  if (!buf.length || buf.length < 1024) {
+    throw new Error('Downloaded file is empty or invalid');
+  }
+
+  return buf;
+}
+
+async function fetchMp4Buffer(watchUrl) {
+  const errors = [];
+
+  for (const endpoint of DEFAULT_ENDPOINTS) {
+    try {
+      return await trySingleEndpoint(endpoint, watchUrl);
+    } catch (err) {
+      errors.push(err?.message || String(err));
+    }
+  }
+
+  throw new Error(errors.join(' | ') || 'All video downloader endpoints failed');
 }
 
 async function runYtMp4({ sock, from, msg, args, sendBrandReply }) {
