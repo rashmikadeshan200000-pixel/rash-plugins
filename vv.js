@@ -2,9 +2,64 @@ import { downloadContentFromMessage } from '@whiskeysockets/baileys';
 
 const FOOTER = '\n\n*Rash MD💋*';
 
-// Cache recent messages so deleted / view-once messages can be recovered
+// Store recent messages so deleted / view-once messages can be recovered
 const messageStore = new Map();
-const MAX_STORE_SIZE = 1500;
+const MAX_STORE_SIZE = 3000;
+
+// Prevent duplicate processing if both sock listener & plugin router fire
+const processedEventIds = new Set();
+const MAX_PROCESSED_IDS = 4000;
+
+function markProcessed(eventKey) {
+  if (!eventKey) return false;
+  if (processedEventIds.has(eventKey)) return true;
+  if (processedEventIds.size >= MAX_PROCESSED_IDS) {
+    const firstKey = processedEventIds.values().next().value;
+    processedEventIds.delete(firstKey);
+  }
+  processedEventIds.add(eventKey);
+  return false;
+}
+
+function normalizeUserJid(rawJid, preferLid = false) {
+  if (!rawJid || typeof rawJid !== 'string') return null;
+  const base = rawJid.split(':')[0].trim();
+  if (!base) return null;
+  const num = base.split('@')[0];
+  if (!num) return null;
+  if (preferLid || base.endsWith('@lid')) return `${num}@lid`;
+  return `${num}@s.whatsapp.net`;
+}
+
+function getOwnerTargets(sock) {
+  const targets = [];
+  const pushUnique = (jid) => {
+    if (jid && !targets.includes(jid)) targets.push(jid);
+  };
+
+  if (sock?.user?.id) {
+    pushUnique(normalizeUserJid(sock.user.id, false));
+    pushUnique(normalizeUserJid(sock.user.id, true));
+  }
+  if (sock?.user?.lid) {
+    pushUnique(normalizeUserJid(sock.user.lid, true));
+    pushUnique(normalizeUserJid(sock.user.lid, false));
+  }
+  return targets;
+}
+
+async function sendToOwnerInbox(sock, payload) {
+  const targets = getOwnerTargets(sock);
+  for (const target of targets) {
+    try {
+      const sent = await sock.sendMessage(target, payload);
+      if (sent?.key?.id) return sent;
+    } catch {
+      // try next JID format
+    }
+  }
+  return null;
+}
 
 function storeIncomingMessage(msg) {
   const id = msg?.key?.id;
@@ -21,14 +76,6 @@ function storeIncomingMessage(msg) {
   });
 }
 
-function getOwnerInboxJid(sock) {
-  const rawId = sock?.user?.id || sock?.user?.lid || '';
-  if (!rawId) return null;
-  const cleanNum = rawId.split(':')[0].split('@')[0];
-  if (!cleanNum) return null;
-  return rawId.includes('@lid') ? `${cleanNum}@lid` : `${cleanNum}@s.whatsapp.net`;
-}
-
 async function react(sock, jid, msg, emoji) {
   if (!sock || !jid || !msg?.key?.id) return;
   try {
@@ -36,17 +83,21 @@ async function react(sock, jid, msg, emoji) {
       react: { text: emoji, key: msg.key }
     });
   } catch {
-    // ignore reaction failures
+    // ignore reaction error
   }
 }
 
-/**
- * Unwrap viewOnceMessage / viewOnceMessageV2 / viewOnceMessageV2Extension
- */
+function sendCleanText(sock, from, msg, sendBrandReply, text) {
+  if (typeof sendBrandReply === 'function') {
+    return sendBrandReply(sock, from, msg, text, { withImage: false });
+  }
+  return sock.sendMessage(from, { text }, { quoted: msg });
+}
+
 function unwrapViewOnce(content) {
   let cur = content;
   let guard = 0;
-  while (cur && guard < 6) {
+  while (cur && guard < 8) {
     guard++;
     if (cur.viewOnceMessage?.message) {
       cur = cur.viewOnceMessage.message;
@@ -60,16 +111,35 @@ function unwrapViewOnce(content) {
       cur = cur.viewOnceMessageV2Extension.message;
       continue;
     }
+    if (cur.ephemeralMessage?.message) {
+      cur = cur.ephemeralMessage.message;
+      continue;
+    }
+    if (cur.documentWithCaptionMessage?.message) {
+      cur = cur.documentWithCaptionMessage.message;
+      continue;
+    }
     break;
   }
   return cur || null;
 }
 
+function hasMediaDownloadFields(payload) {
+  if (!payload || typeof payload !== 'object') return false;
+  return Boolean(
+    payload.url ||
+      payload.directPath ||
+      payload.mediaKey ||
+      payload.fileEncSha256 ||
+      payload.jpegThumbnail
+  );
+}
+
 function extractMediaDescriptor(rawMsgContent) {
   const unwrapped = unwrapViewOnce(rawMsgContent);
-  if (!unwrapped) return null;
+  if (!unwrapped || typeof unwrapped !== 'object') return null;
 
-  if (unwrapped.imageMessage) {
+  if (unwrapped.imageMessage && hasMediaDownloadFields(unwrapped.imageMessage)) {
     return {
       mediaType: 'image',
       baileysType: 'image',
@@ -78,7 +148,7 @@ function extractMediaDescriptor(rawMsgContent) {
       mimetype: unwrapped.imageMessage.mimetype || 'image/jpeg'
     };
   }
-  if (unwrapped.videoMessage) {
+  if (unwrapped.videoMessage && hasMediaDownloadFields(unwrapped.videoMessage)) {
     return {
       mediaType: 'video',
       baileysType: 'video',
@@ -87,7 +157,7 @@ function extractMediaDescriptor(rawMsgContent) {
       mimetype: unwrapped.videoMessage.mimetype || 'video/mp4'
     };
   }
-  if (unwrapped.audioMessage) {
+  if (unwrapped.audioMessage && hasMediaDownloadFields(unwrapped.audioMessage)) {
     return {
       mediaType: 'audio',
       baileysType: 'audio',
@@ -97,7 +167,7 @@ function extractMediaDescriptor(rawMsgContent) {
       ptt: Boolean(unwrapped.audioMessage.ptt)
     };
   }
-  if (unwrapped.documentMessage) {
+  if (unwrapped.documentMessage && hasMediaDownloadFields(unwrapped.documentMessage)) {
     return {
       mediaType: 'document',
       baileysType: 'document',
@@ -116,7 +186,9 @@ function hasViewOnceFlag(rawMsgContent) {
   if (
     rawMsgContent.viewOnceMessage ||
     rawMsgContent.viewOnceMessageV2 ||
-    rawMsgContent.viewOnceMessageV2Extension
+    rawMsgContent.viewOnceMessageV2Extension ||
+    rawMsgContent.ephemeralMessage?.message?.viewOnceMessage ||
+    rawMsgContent.ephemeralMessage?.message?.viewOnceMessageV2
   ) {
     return true;
   }
@@ -127,67 +199,46 @@ function hasViewOnceFlag(rawMsgContent) {
 }
 
 async function downloadMediaToBuffer(descriptor) {
-  const stream = await downloadContentFromMessage(descriptor.payload, descriptor.baileysType);
-  const chunks = [];
-  for await (const chunk of stream) {
-    chunks.push(chunk);
-  }
-  return Buffer.concat(chunks);
-}
+  const payload = descriptor.payload;
+  const normalizedPayload = { ...payload };
 
-async function sendMediaPayload(sock, targetJid, descriptor, buffer, extraCaption = '', quotedMsg = null) {
-  const combinedCaption = [descriptor.caption, extraCaption].filter(Boolean).join('\n\n');
-
-  if (descriptor.mediaType === 'image') {
-    return sock.sendMessage(
-      targetJid,
-      {
-        image: buffer,
-        mimetype: descriptor.mimetype,
-        caption: combinedCaption || undefined
-      },
-      quotedMsg ? { quoted: quotedMsg } : undefined
-    );
-  }
-
-  if (descriptor.mediaType === 'video') {
-    return sock.sendMessage(
-      targetJid,
-      {
-        video: buffer,
-        mimetype: descriptor.mimetype,
-        caption: combinedCaption || undefined
-      },
-      quotedMsg ? { quoted: quotedMsg } : undefined
-    );
-  }
-
-  if (descriptor.mediaType === 'audio') {
-    await sock.sendMessage(
-      targetJid,
-      {
-        audio: buffer,
-        mimetype: descriptor.mimetype,
-        ptt: descriptor.ptt
-      },
-      quotedMsg ? { quoted: quotedMsg } : undefined
-    );
-    if (extraCaption) {
-      return sock.sendMessage(targetJid, { text: extraCaption });
+  if (!normalizedPayload.directPath && typeof normalizedPayload.url === 'string') {
+    try {
+      const parsed = new URL(normalizedPayload.url);
+      if (parsed.pathname) {
+        normalizedPayload.directPath = parsed.pathname;
+      }
+    } catch {
+      // ignore invalid URL
     }
-    return null;
   }
 
-  return sock.sendMessage(
-    targetJid,
-    {
-      document: buffer,
-      mimetype: descriptor.mimetype,
-      fileName: descriptor.fileName,
-      caption: combinedCaption || undefined
-    },
-    quotedMsg ? { quoted: quotedMsg } : undefined
-  );
+  try {
+    const stream = await downloadContentFromMessage(normalizedPayload, descriptor.baileysType);
+    const chunks = [];
+    for await (const chunk of stream) {
+      chunks.push(chunk);
+    }
+    const buf = Buffer.concat(chunks);
+    if (buf.length > 0) return buf;
+  } catch (err) {
+    if (descriptor.mediaType === 'image' && payload.jpegThumbnail) {
+      if (Buffer.isBuffer(payload.jpegThumbnail) && payload.jpegThumbnail.length > 0) {
+        return payload.jpegThumbnail;
+      }
+      if (typeof payload.jpegThumbnail === 'string') {
+        const b64 = Buffer.from(payload.jpegThumbnail, 'base64');
+        if (b64.length > 0) return b64;
+      }
+      if (payload.jpegThumbnail instanceof Uint8Array) {
+        const b = Buffer.from(payload.jpegThumbnail);
+        if (b.length > 0) return b;
+      }
+    }
+    throw err;
+  }
+
+  throw new Error('Empty media stream');
 }
 
 function extractTextFromMessage(rawMsgContent) {
@@ -212,6 +263,10 @@ function getQuotedMessageFromMsg(msg) {
 
   if (!ctx) return null;
 
+  if (ctx.stanzaId && messageStore.has(ctx.stanzaId)) {
+    return messageStore.get(ctx.stanzaId).msg;
+  }
+
   if (ctx.quotedMessage) {
     return {
       key: {
@@ -224,95 +279,262 @@ function getQuotedMessageFromMsg(msg) {
     };
   }
 
-  if (ctx.stanzaId && messageStore.has(ctx.stanzaId)) {
-    return messageStore.get(ctx.stanzaId).msg;
-  }
-
   return null;
 }
 
+async function deliverMediaToTarget(sock, targetJid, descriptor, buffer, captionText = '', quotedMsg = null) {
+  if (descriptor.mediaType === 'image') {
+    return sock.sendMessage(
+      targetJid,
+      {
+        image: buffer,
+        mimetype: descriptor.mimetype,
+        caption: captionText || undefined
+      },
+      quotedMsg ? { quoted: quotedMsg } : undefined
+    );
+  }
+  if (descriptor.mediaType === 'video') {
+    return sock.sendMessage(
+      targetJid,
+      {
+        video: buffer,
+        mimetype: descriptor.mimetype,
+        caption: captionText || undefined
+      },
+      quotedMsg ? { quoted: quotedMsg } : undefined
+    );
+  }
+  if (descriptor.mediaType === 'audio') {
+    await sock.sendMessage(
+      targetJid,
+      {
+        audio: buffer,
+        mimetype: descriptor.mimetype,
+        ptt: descriptor.ptt
+      },
+      quotedMsg ? { quoted: quotedMsg } : undefined
+    );
+    if (captionText) {
+      return sock.sendMessage(targetJid, { text: captionText });
+    }
+    return null;
+  }
+  return sock.sendMessage(
+    targetJid,
+    {
+      document: buffer,
+      mimetype: descriptor.mimetype,
+      fileName: descriptor.fileName,
+      caption: captionText || undefined
+    },
+    quotedMsg ? { quoted: quotedMsg } : undefined
+  );
+}
+
 /**
- * Handle deleted messages & auto-forward View Once messages to owner inbox
+ * Process a deleted message target (works for both messages.upsert protocolMessage & messages.update)
  */
-async function handleBackgroundEvents({ sock, msg }) {
-  const ownerJid = getOwnerInboxJid(sock);
-  const from = msg?.key?.remoteJid;
-  if (!from || !msg?.message) return;
+async function handleDeletedTarget({ sock, chatJid, deletedId, actorJid }) {
+  if (!deletedId) return;
+  const dedupeKey = `del:${chatJid || ''}:${deletedId}`;
+  if (markProcessed(dedupeKey)) return;
 
-  // 1. Check if message is a delete protocol message
-  const protocolMsg = msg.message.protocolMessage;
-  if (protocolMsg && Number(protocolMsg.type) === 0 && protocolMsg.key?.id) {
-    const deletedId = protocolMsg.key.id;
-    const cached = messageStore.get(deletedId);
+  const cached = messageStore.get(deletedId);
+  if (!cached?.msg) return;
 
-    if (cached && ownerJid) {
-      const originalMsg = cached.msg;
-      const senderJid =
-        originalMsg?.key?.participant ||
-        protocolMsg.key?.participant ||
-        originalMsg?.key?.remoteJid ||
-        from;
+  const originalMsg = cached.msg;
+  const senderJid =
+    actorJid ||
+    originalMsg?.key?.participant ||
+    originalMsg?.key?.remoteJid ||
+    chatJid ||
+    'unknown';
 
-      const textBody = extractTextFromMessage(originalMsg?.message);
-      const mediaDesc = extractMediaDescriptor(originalMsg?.message);
+  const senderNum = String(senderJid).split('@')[0];
+  const chatDisplay = chatJid || originalMsg?.key?.remoteJid || 'Chat';
+  const textBody = extractTextFromMessage(originalMsg?.message);
+  const mediaDesc = extractMediaDescriptor(originalMsg?.message);
 
-      const headerInfo =
-        `╭━━〔 *🗑️ ANTI-DELETE ALERT* 〕━━╮\n` +
-        `┃ 👤 *Sender:* @${String(senderJid).split('@')[0]}\n` +
+  const header =
+    `╭━━〔 *🗑️ ANTI-DELETE ALERT* 〕━━╮\n` +
+    `┃ 👤 *Sender:* @${senderNum}\n` +
+    `┃ 💬 *Chat:* ${chatDisplay}\n` +
+    `╰━━━━━━━━━━━━━━━━━━━━━━━━━━━━╯`;
+
+  try {
+    if (mediaDesc) {
+      const buf = await downloadMediaToBuffer(mediaDesc);
+      const fullCap = `${header}${textBody ? `\n📝 *Caption:* ${textBody}` : ''}${FOOTER}`;
+      if (mediaDesc.mediaType === 'image') {
+        await sendToOwnerInbox(sock, {
+          image: buf,
+          mimetype: mediaDesc.mimetype,
+          caption: fullCap,
+          mentions: [senderJid]
+        });
+      } else if (mediaDesc.mediaType === 'video') {
+        await sendToOwnerInbox(sock, {
+          video: buf,
+          mimetype: mediaDesc.mimetype,
+          caption: fullCap,
+          mentions: [senderJid]
+        });
+      } else if (mediaDesc.mediaType === 'audio') {
+        await sendToOwnerInbox(sock, {
+          audio: buf,
+          mimetype: mediaDesc.mimetype,
+          ptt: mediaDesc.ptt
+        });
+        await sendToOwnerInbox(sock, {
+          text: fullCap,
+          mentions: [senderJid]
+        });
+      } else {
+        await sendToOwnerInbox(sock, {
+          document: buf,
+          mimetype: mediaDesc.mimetype,
+          fileName: mediaDesc.fileName,
+          caption: fullCap,
+          mentions: [senderJid]
+        });
+      }
+    } else if (textBody) {
+      await sendToOwnerInbox(sock, {
+        text: `${header}\n📝 *Deleted Message:*\n${textBody}${FOOTER}`,
+        mentions: [senderJid]
+      });
+    } else {
+      await sendToOwnerInbox(sock, {
+        text: `${header}\n📝 *Deleted Message:* [Unsupported / Empty message content]${FOOTER}`,
+        mentions: [senderJid]
+      });
+    }
+  } catch {
+    // ignore anti-delete delivery error
+  }
+}
+
+/**
+ * Main incoming message handler for storing messages, catching deletes & forwarding view-once
+ */
+async function processIncomingVvMessage({ sock, msg }) {
+  if (!msg?.message) return;
+  const from = msg.key?.remoteJid;
+  if (!from) return;
+
+  const ownerTargets = getOwnerTargets(sock);
+  const isFromOwnerInbox = ownerTargets.includes(from);
+
+  // 1. Detect protocol delete message (type 0 = REVOKE)
+  const proto = msg.message.protocolMessage;
+  if (proto && (Number(proto.type) === 0 || proto.type === 'REVOKE')) {
+    const deletedId = proto.key?.id || proto.key?.stanzaId;
+    const actorJid = proto.key?.participant || msg.key?.participant || msg.key?.remoteJid;
+    await handleDeletedTarget({
+      sock,
+      chatJid: proto.key?.remoteJid || from,
+      deletedId,
+      actorJid
+    });
+    return;
+  }
+
+  // 2. Store normal incoming message so if it gets deleted later we have it
+  storeIncomingMessage(msg);
+
+  // 3. Auto-forward View Once media straight to owner inbox
+  if (hasViewOnceFlag(msg.message) && !isFromOwnerInbox) {
+    const voKey = `vo:${msg.key?.id || ''}`;
+    if (markProcessed(voKey)) return;
+
+    const mediaDesc = extractMediaDescriptor(msg.message);
+    if (mediaDesc) {
+      const senderJid = msg.key?.participant || from;
+      const senderNum = String(senderJid).split('@')[0];
+      const voHeader =
+        `╭━━〔 *👁️ VIEW ONCE CAPTURED* 〕━━╮\n` +
+        `┃ 👤 *From:* @${senderNum}\n` +
         `┃ 💬 *Chat:* ${from}\n` +
-        `╰━━━━━━━━━━━━━━━━━━━━━━━━━━━━╯`;
+        `╰━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━╯` +
+        (mediaDesc.caption ? `\n📝 *Caption:* ${mediaDesc.caption}` : '') +
+        FOOTER;
 
       try {
-        if (mediaDesc) {
-          const buf = await downloadMediaToBuffer(mediaDesc);
-          await sendMediaPayload(
-            sock,
-            ownerJid,
-            mediaDesc,
-            buf,
-            `${headerInfo}${textBody ? `\n📝 *Caption/Text:* ${textBody}` : ''}${FOOTER}`
-          );
-        } else if (textBody) {
-          await sock.sendMessage(ownerJid, {
-            text: `${headerInfo}\n📝 *Deleted Message:*\n${textBody}${FOOTER}`,
+        const buf = await downloadMediaToBuffer(mediaDesc);
+        if (mediaDesc.mediaType === 'image') {
+          await sendToOwnerInbox(sock, {
+            image: buf,
+            mimetype: mediaDesc.mimetype,
+            caption: voHeader,
+            mentions: [senderJid]
+          });
+        } else if (mediaDesc.mediaType === 'video') {
+          await sendToOwnerInbox(sock, {
+            video: buf,
+            mimetype: mediaDesc.mimetype,
+            caption: voHeader,
+            mentions: [senderJid]
+          });
+        } else if (mediaDesc.mediaType === 'audio') {
+          await sendToOwnerInbox(sock, {
+            audio: buf,
+            mimetype: mediaDesc.mimetype,
+            ptt: mediaDesc.ptt
+          });
+          await sendToOwnerInbox(sock, {
+            text: voHeader,
+            mentions: [senderJid]
+          });
+        } else {
+          await sendToOwnerInbox(sock, {
+            document: buf,
+            mimetype: mediaDesc.mimetype,
+            fileName: mediaDesc.fileName,
+            caption: voHeader,
             mentions: [senderJid]
           });
         }
       } catch {
-        // ignore anti-delete forward error
+        // ignore view-once forward error
       }
     }
-    return;
   }
+}
 
-  // 2. Store message for future anti-delete / .vv lookup
-  storeIncomingMessage(msg);
+/**
+ * Attach directly to Baileys socket if index.js doesn't call plugin onMessage hooks
+ */
+export function attachVvListeners(sock) {
+  if (!sock?.ev || sock.__vvAttached) return;
+  sock.__vvAttached = true;
 
-  // 3. Auto-forward View Once media straight to owner inbox (skip if already from owner inbox)
-  if (hasViewOnceFlag(msg.message) && ownerJid && from !== ownerJid) {
-    const mediaDesc = extractMediaDescriptor(msg.message);
-    if (mediaDesc) {
-      const senderJid = msg?.key?.participant || from;
-      try {
-        const buf = await downloadMediaToBuffer(mediaDesc);
-        const voHeader =
-          `╭━━〔 *👁️ VIEW ONCE CAPTURED* 〕━━╮\n` +
-          `┃ 👤 *From:* @${String(senderJid).split('@')[0]}\n` +
-          `┃ 💬 *Chat:* ${from}\n` +
-          `╰━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━╯`;
+  sock.ev.on('messages.upsert', async ({ messages }) => {
+    for (const m of messages || []) {
+      await processIncomingVvMessage({ sock, msg: m });
+    }
+  });
 
-        await sendMediaPayload(
+  sock.ev.on('messages.update', async (updates) => {
+    for (const u of updates || []) {
+      const deletedId = u?.key?.id;
+      const chatJid = u?.key?.remoteJid;
+      const isRevoke =
+        u?.update?.message === null ||
+        u?.update?.messageStubType === 1 || // REVOKE stub
+        u?.update?.messageStubType === 'REVOKE' ||
+        Number(u?.update?.protocolMessage?.type) === 0;
+
+      if (isRevoke && deletedId) {
+        await handleDeletedTarget({
           sock,
-          ownerJid,
-          mediaDesc,
-          buf,
-          `${voHeader}${FOOTER}`
-        );
-      } catch {
-        // ignore view-once auto-forward error
+          chatJid,
+          deletedId,
+          actorJid: u?.key?.participant || chatJid
+        });
       }
     }
-  }
+  });
 }
 
 export default {
@@ -320,29 +542,33 @@ export default {
     name: 'vv',
     aliases: ['viewonce', 'rvo', 'antidelete'],
     category: 'Tools',
-    description: 'Reveal/resend replied View Once or media message & run anti-delete/view-once guards',
+    description: 'Resend replied View Once/media & forward deleted/view-once messages to inbox',
     run: async ({ sock, from, msg, sendBrandReply }) => {
+      attachVvListeners(sock);
       storeIncomingMessage(msg);
 
       const quotedMsg = getQuotedMessageFromMsg(msg);
       if (!quotedMsg?.message) {
         await react(sock, from, msg, '⚠️');
-        const info =
-          `⚠️ *Usage:* Reply / mention a *View Once* photo/video/audio message with \`.vv\` to resend it.${FOOTER}`;
-        if (typeof sendBrandReply === 'function') {
-          return sendBrandReply(sock, from, msg, info, { withImage: false });
-        }
-        return sock.sendMessage(from, { text: info }, { quoted: msg });
+        return sendCleanText(
+          sock,
+          from,
+          msg,
+          sendBrandReply,
+          `⚠️ *Usage:* Reply to a *View Once* photo/video/audio message with \`.vv\` to resend it.`
+        );
       }
 
       const mediaDesc = extractMediaDescriptor(quotedMsg.message);
       if (!mediaDesc) {
         await react(sock, from, msg, '⚠️');
-        const errInfo = `⚠️ *Replied message does not contain viewable media (photo/video/audio/doc).*${FOOTER}`;
-        if (typeof sendBrandReply === 'function') {
-          return sendBrandReply(sock, from, msg, errInfo, { withImage: false });
-        }
-        return sock.sendMessage(from, { text: errInfo }, { quoted: msg });
+        return sendCleanText(
+          sock,
+          from,
+          msg,
+          sendBrandReply,
+          `⚠️ *Replied message does not contain downloadable media.*`
+        );
       }
 
       await react(sock, from, msg, '⏳');
@@ -352,21 +578,23 @@ export default {
           throw new Error('Could not download media buffer.');
         }
 
-        await sendMediaPayload(sock, from, mediaDesc, buf, FOOTER, msg);
+        await deliverMediaToTarget(sock, from, mediaDesc, buf, '', msg);
         await react(sock, from, msg, '✅');
       } catch (err) {
         await react(sock, from, msg, '⚠️');
-        const failMsg = `⚠️ *Failed to send media:* \`${err?.message || 'Unknown error'}\`${FOOTER}`;
-        if (typeof sendBrandReply === 'function') {
-          return sendBrandReply(sock, from, msg, failMsg, { withImage: false });
-        }
-        return sock.sendMessage(from, { text: failMsg }, { quoted: msg });
+        return sendCleanText(
+          sock,
+          from,
+          msg,
+          sendBrandReply,
+          `⚠️ *Failed to send media:* \`${err?.message || 'Unknown error'}\``
+        );
       }
     },
 
-    // Automatic passive hook for every incoming message (anti-delete + view-once inbox save)
     onMessage: async ({ sock, msg }) => {
-      await handleBackgroundEvents({ sock, msg });
+      attachVvListeners(sock);
+      await processIncomingVvMessage({ sock, msg });
       return false;
     }
   }
