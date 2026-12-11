@@ -1,5 +1,8 @@
 const FOOTER = '\n\n*Rash MD💋*';
 
+// Search results cache per chat (search list message එකට reply කරලා 1-5 ගහන්න)
+const ytSearchCache = new Map();
+
 function decodeHtml(str = '') {
   return str
     .replace(/&amp;/g, '&')
@@ -9,9 +12,6 @@ function decodeHtml(str = '') {
     .replace(/&gt;/g, '>');
 }
 
-/**
- * npm package නැතුව YouTube search results ගන්න helper එක
- */
 async function searchYouTubeNoPkg(query) {
   const url = `https://www.youtube.com/results?search_query=${encodeURIComponent(query)}`;
   const res = await fetch(url, {
@@ -29,8 +29,10 @@ async function searchYouTubeNoPkg(query) {
   const results = [];
   const seenIds = new Set();
 
-  // ytInitialData JSON තුළින් videoRenderers අල්ලගැනීම
-  const match = html.match(/var ytInitialData = (\{.*?\});<\/script>/s) || html.match(/ytInitialData\s*=\s*(\{.*?\});/s);
+  const match =
+    html.match(/var ytInitialData = (\{.*?\});<\/script>/s) ||
+    html.match(/ytInitialData\s*=\s*(\{.*?\});/s);
+
   if (match && match[1]) {
     try {
       const data = JSON.parse(match[1]);
@@ -73,11 +75,10 @@ async function searchYouTubeNoPkg(query) {
         }
       }
     } catch {
-      // fallback regex below
+      // fallback below
     }
   }
 
-  // Fallback regex
   if (!results.length) {
     const idRegex = /"videoId":"([a-zA-Z0-9_-]{11})"/g;
     let m;
@@ -99,9 +100,6 @@ async function searchYouTubeNoPkg(query) {
   return results;
 }
 
-/**
- * Public endpoints හරහා MP4 / MP3 buffer ගන්න helper එක
- */
 async function fetchYouTubeMedia(ytUrl, mode = 'mp4') {
   const encoded = encodeURIComponent(ytUrl);
   const endpoints =
@@ -169,7 +167,7 @@ export default {
   yt: {
     name: 'yt',
     category: 'Media',
-    description: 'Search YouTube & download from list (.yt [1-5] <query or url>)',
+    description: 'Search YouTube & pick/download (.yt [1-5] <query>)',
     run: async ({ sock, from, msg, args, sendBrandReply }) => {
       const { pickIndex, query } = parsePickAndQuery(args);
 
@@ -178,7 +176,7 @@ export default {
           sock,
           from,
           msg,
-          `⚠️ *Usage:*\n• \`.yt song name\` (searches & tries #1)\n• \`.yt 2 song name\` (searches & tries #2)\n• \`.yt https://youtu.be/... \``,
+          `⚠️ *Usage:*\n• \`.yt song name\` (search list)\n• \`.yt 2 song name\` (pick #2 & download)\n• \`.yt https://youtu.be/... \``,
           { withImage: true }
         );
       }
@@ -198,11 +196,13 @@ export default {
         });
       }
 
-      const chosen = videos[Math.min(pickIndex, videos.length - 1)];
-      const listText = videos
-        .slice(0, 5)
+      const sliceList = videos.slice(0, 5);
+      const safeIdx = Math.min(pickIndex, sliceList.length - 1);
+      const chosen = sliceList[safeIdx];
+
+      const listText = sliceList
         .map((v, idx) => {
-          const mark = idx === Math.min(pickIndex, videos.length - 1) ? '👉 ' : '';
+          const mark = idx === safeIdx ? '👉 ' : '';
           return (
             `${mark}*${idx + 1}.* ${v.title}\n` +
             `    ⏱️ ${v.duration}${v.views ? ` | 👁️ ${v.views}` : ''}\n` +
@@ -211,18 +211,22 @@ export default {
         })
         .join('\n\n');
 
-      await sendBrandReply(
+      const sentList = await sendBrandReply(
         sock,
         from,
         msg,
         `╭━━〔 *🎬 YOUTUBE SEARCH* 〕━━╮\n` +
           `┃ 🔎 *Query:* ${query}\n` +
-          `┃ 🎯 *Selected:* #${Math.min(pickIndex, videos.length - 1) + 1}\n` +
+          `┃ 🎯 *Selected:* #${safeIdx + 1}\n` +
           `╰━━━━━━━━━━━━━━━━━━━━━━━━━╯\n\n` +
           `${listText}\n\n` +
-          `⏳ _Downloading selected video:_ *${chosen.title}*...`,
+          `⏳ _Downloading #${safeIdx + 1}:_ *${chosen.title}*...`,
         { withImage: true }
       );
+
+      if (sentList?.key?.id) {
+        ytSearchCache.set(sentList.key.id, { videos: sliceList, time: Date.now() });
+      }
 
       const dl = await fetchYouTubeMedia(chosen.url, 'mp4');
       if (dl.ok) {
@@ -240,7 +244,7 @@ export default {
           sock,
           from,
           msg,
-          `⚠️ *Direct video download is currently blocked/unavailable on cloud servers.*\n\n` +
+          `⚠️ *Cloud server blocked/timed out direct video download.*\n\n` +
             `🎬 *Selected:* ${chosen.title}\n` +
             `🔗 *Link:* ${chosen.url}`,
           { withImage: true }
@@ -249,64 +253,52 @@ export default {
     }
   },
 
-  ytmp3: {
-    name: 'ytmp3',
+  // Search list message එකට reply කරලා `1`..`5` ගහන අයට fallback command
+  ytdl: {
+    name: 'ytdl',
     category: 'Media',
-    description: 'Download YouTube MP3 (.ytmp3 [1-5] <query or url>)',
+    description: 'Download picked item (.ytdl <1-5>)',
     run: async ({ sock, from, msg, args, sendBrandReply }) => {
-      const { pickIndex, query } = parsePickAndQuery(args);
+      const pick = Number(args[0]);
+      const quotedId =
+        msg?.message?.extendedTextMessage?.contextInfo?.stanzaId || null;
 
-      if (!query) {
+      const cached =
+        (quotedId && ytSearchCache.get(quotedId)) ||
+        Array.from(ytSearchCache.values()).pop();
+
+      if (!cached || !Array.isArray(cached.videos) || !pick || pick < 1 || pick > cached.videos.length) {
         return sendBrandReply(
           sock,
           from,
           msg,
-          `⚠️ *Usage:* \`.ytmp3 [1-5] song name or link\``,
+          `⚠️ *Usage:* Reply to a \`.yt\` search list with \`.ytdl 1\` (or use \`.yt 1 song name\`).`,
           { withImage: true }
         );
       }
 
-      const isDirectUrl = /^https?:\/\/(www\.)?(youtube\.com|youtu\.be)\//i.test(query);
-      const videos = isDirectUrl
-        ? [{ title: 'Direct YouTube Link', duration: 'N/A', url: query }]
-        : await searchYouTubeNoPkg(query);
+      const chosen = cached.videos[pick - 1];
+      await sendBrandReply(sock, from, msg, `⏳ *Downloading #${pick}:* *${chosen.title}*...`, {
+        withImage: false
+      });
 
-      if (!videos.length) {
-        return sendBrandReply(sock, from, msg, `❌ No audio results found for \`${query}\`.`, {
-          withImage: true
-        });
-      }
-
-      const chosen = videos[Math.min(pickIndex, videos.length - 1)];
-
-      await sendBrandReply(
-        sock,
-        from,
-        msg,
-        `🎵 *Fetching MP3 (#${Math.min(pickIndex, videos.length - 1) + 1}):* *${chosen.title}*...`,
-        { withImage: false }
-      );
-
-      const dl = await fetchYouTubeMedia(chosen.url, 'mp3');
+      const dl = await fetchYouTubeMedia(chosen.url, 'mp4');
       if (dl.ok) {
         await sock.sendMessage(
           from,
           {
-            audio: dl.buffer,
-            mimetype: 'audio/mpeg',
-            ptt: false
+            video: dl.buffer,
+            mimetype: 'video/mp4',
+            caption: `🎬 *${chosen.title}*${FOOTER}`
           },
           { quoted: msg }
         );
-        await sendBrandReply(sock, from, msg, `✅ *Sent MP3:* *${chosen.title}*`, {
-          withImage: true
-        });
       } else {
         await sendBrandReply(
           sock,
           from,
           msg,
-          `⚠️ *MP3 download couldn't complete right now.*\n🔗 ${chosen.url}`,
+          `⚠️ *Direct download unavailable on this server right now.*\n🔗 ${chosen.url}`,
           { withImage: true }
         );
       }
