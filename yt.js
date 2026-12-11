@@ -1,7 +1,27 @@
 const FOOTER = '\n\n*Rash MD💋*';
 
-// Search results cache per chat (search list message එකට reply කරලා 1-5 ගහන්න)
-const ytSearchCache = new Map();
+// Stage caches (keyed by bot message stanzaId)
+const searchStageCache = new Map();
+const typeStageCache = new Map();
+const videoFormatStageCache = new Map();
+const audioFormatStageCache = new Map();
+
+/**
+ * Message එකකට WhatsApp reaction දාන helper එක
+ */
+async function reactMsg(sock, from, targetMsg, emoji) {
+  if (!targetMsg?.key?.id) return;
+  try {
+    await sock.sendMessage(from, {
+      react: {
+        text: emoji,
+        key: targetMsg.key
+      }
+    });
+  } catch {
+    // ignore reaction error so main flow never stops
+  }
+}
 
 function decodeHtml(str = '') {
   return str
@@ -10,6 +30,46 @@ function decodeHtml(str = '') {
     .replace(/&#39;/g, "'")
     .replace(/&lt;/g, '<')
     .replace(/&gt;/g, '>');
+}
+
+function parseDurationToSeconds(durStr = '') {
+  if (!durStr || durStr === 'N/A') return 180;
+  const parts = durStr.split(':').map((n) => Number(n.trim()));
+  if (parts.some((n) => Number.isNaN(n))) return 180;
+  if (parts.length === 3) return parts[0] * 3600 + parts[1] * 60 + parts[2];
+  if (parts.length === 2) return parts[0] * 60 + parts[1];
+  return parts[0] || 180;
+}
+
+function formatBytes(bytes) {
+  if (!bytes || bytes <= 0) return 'N/A';
+  const mb = bytes / (1024 * 1024);
+  if (mb >= 1024) return `${(mb / 1024).toFixed(2)} GB`;
+  return `${mb.toFixed(1)} MB`;
+}
+
+function getEstimatedSizes(durationStr = 'N/A') {
+  const sec = parseDurationToSeconds(durationStr);
+  const mins = Math.max(sec / 60, 0.5);
+
+  return {
+    video: [
+      { label: '1080p (Full HD)', mbPerMin: 24, quality: '1080' },
+      { label: '720p (HD)', mbPerMin: 12, quality: '720' },
+      { label: '480p (SD)', mbPerMin: 6.5, quality: '480' },
+      { label: '360p (Low/Fast)', mbPerMin: 3.8, quality: '360' }
+    ].map((q) => ({
+      ...q,
+      sizeText: `~${(mins * q.mbPerMin).toFixed(1)} MB`
+    })),
+    audio: [
+      { label: 'MP3 320kbps (High)', mbPerMin: 2.4, quality: '320' },
+      { label: 'MP3 128kbps (Standard)', mbPerMin: 1.0, quality: '128' }
+    ].map((a) => ({
+      ...a,
+      sizeText: `~${(mins * a.mbPerMin).toFixed(1)} MB`
+    }))
+  };
 }
 
 async function searchYouTubeNoPkg(query) {
@@ -65,7 +125,8 @@ async function searchYouTubeNoPkg(query) {
               title: decodeHtml(title),
               duration,
               views,
-              url: `https://youtu.be/${id}`
+              url: `https://youtu.be/${id}`,
+              thumbUrl: `https://i.ytimg.com/vi/${id}/hqdefault.jpg`
             });
           }
         }
@@ -91,7 +152,8 @@ async function searchYouTubeNoPkg(query) {
           title: `YouTube Video (${id})`,
           duration: 'N/A',
           views: '',
-          url: `https://youtu.be/${id}`
+          url: `https://youtu.be/${id}`,
+          thumbUrl: `https://i.ytimg.com/vi/${id}/hqdefault.jpg`
         });
       }
     }
@@ -100,7 +162,17 @@ async function searchYouTubeNoPkg(query) {
   return results;
 }
 
-async function fetchYouTubeMedia(ytUrl, mode = 'mp4') {
+async function fetchBufferSafe(url, timeoutMs = 15000) {
+  try {
+    const res = await fetch(url, { signal: AbortSignal.timeout(timeoutMs) });
+    if (!res.ok) return null;
+    return Buffer.from(await res.arrayBuffer());
+  } catch {
+    return null;
+  }
+}
+
+async function fetchYouTubeMedia(ytUrl, mode = 'mp4', quality = '720') {
   const encoded = encodeURIComponent(ytUrl);
   const endpoints =
     mode === 'mp3'
@@ -110,6 +182,7 @@ async function fetchYouTubeMedia(ytUrl, mode = 'mp4') {
           `https://widipe.com/download/ytmp3?url=${encoded}`
         ]
       : [
+          `https://api.siputzx.my.id/api/d/ytmp4?url=${encoded}&quality=${encodeURIComponent(quality)}`,
           `https://api.siputzx.my.id/api/d/ytmp4?url=${encoded}`,
           `https://api.ryzendesu.vip/api/downloader/ytmp4?url=${encoded}`,
           `https://widipe.com/download/ytmp4?url=${encoded}`
@@ -138,6 +211,7 @@ async function fetchYouTubeMedia(ytUrl, mode = 'mp4') {
           return {
             ok: true,
             buffer: buf,
+            exactSize: formatBytes(buf.length),
             title: json?.data?.title || json?.title || json?.result?.title || 'YouTube Media'
           };
         }
@@ -150,65 +224,161 @@ async function fetchYouTubeMedia(ytUrl, mode = 'mp4') {
   return { ok: false };
 }
 
-function parsePickAndQuery(args = []) {
-  let pickIndex = 0;
-  let queryParts = [...args];
+function getQuotedId(msg) {
+  return (
+    msg?.message?.extendedTextMessage?.contextInfo?.stanzaId ||
+    msg?.message?.contextInfo?.stanzaId ||
+    null
+  );
+}
 
-  if (queryParts.length > 1 && /^[1-5]$/.test(queryParts[0])) {
-    pickIndex = Number(queryParts[0]) - 1;
-    queryParts = queryParts.slice(1);
+function getIncomingText(msg) {
+  return (
+    msg?.message?.conversation ||
+    msg?.message?.extendedTextMessage?.text ||
+    ''
+  ).trim();
+}
+
+async function sendTypeChoice(sock, from, replyToMsg, videoItem) {
+  const sizes = getEstimatedSizes(videoItem.duration);
+  const estVidSize = sizes.video[1]?.sizeText || 'N/A';
+  const estAudSize = sizes.audio[0]?.sizeText || 'N/A';
+
+  const caption =
+    `╭━━〔 *🎬 SELECTED TRACK* 〕━━╮\n` +
+    `┃ 📌 *Title:* ${videoItem.title}\n` +
+    `┃ ⏱️ *Duration:* ${videoItem.duration || 'N/A'}\n` +
+    `╰━━━━━━━━━━━━━━━━━━━━━━━━━━╯\n\n` +
+    `*Reply with a number to this message:*\n` +
+    `*1.* 🎥 *Video* (${estVidSize} est.)\n` +
+    `*2.* 🎵 *Audio / MP3* (${estAudSize} est.)\n\n` +
+    `_Example: Reply \`1\` for Video or \`2\` for Audio_${FOOTER}`;
+
+  const thumbBuf = videoItem.thumbUrl ? await fetchBufferSafe(videoItem.thumbUrl, 10000) : null;
+
+  const sent = thumbBuf
+    ? await sock.sendMessage(from, { image: thumbBuf, caption }, { quoted: replyToMsg })
+    : await sock.sendMessage(from, { text: caption }, { quoted: replyToMsg });
+
+  if (sent?.key?.id) {
+    typeStageCache.set(sent.key.id, {
+      videoItem,
+      sizes,
+      createdAt: Date.now()
+    });
   }
+  await reactMsg(sock, from, replyToMsg, '🎯');
+}
 
-  const query = queryParts.join(' ').trim();
-  return { pickIndex, query };
+async function sendVideoQualityAndModePrompt(sock, from, replyToMsg, videoItem, videoQualities) {
+  const qLines = videoQualities
+    .map((q, i) => `*${i + 1}.* ${q.label} — \`${q.sizeText}\``)
+    .join('\n');
+
+  const text =
+    `╭━━〔 *🎥 VIDEO OPTIONS* 〕━━╮\n` +
+    `┃ 📌 *Title:* ${videoItem.title}\n` +
+    `┃ ⏱️ *Duration:* ${videoItem.duration || 'N/A'}\n` +
+    `╰━━━━━━━━━━━━━━━━━━━━━━━━━╯\n\n` +
+    `*Available Qualities & Sizes:*\n${qLines}\n\n` +
+    `*How do you want the video? (Reply to this message)*\n` +
+    `*1.* 🎬 *Normal Video* (Play in chat)\n` +
+    `*2.* 📄 *Document Video* (Send as file)\n\n` +
+    `_Tip: Reply \`1\` for Normal Video or \`2\` for Document (or \`1 720\` / \`2 480\` to pick quality)_${FOOTER}`;
+
+  const sent = await sock.sendMessage(from, { text }, { quoted: replyToMsg });
+  if (sent?.key?.id) {
+    videoFormatStageCache.set(sent.key.id, {
+      videoItem,
+      videoQualities,
+      createdAt: Date.now()
+    });
+  }
+  await reactMsg(sock, from, replyToMsg, '🎞️');
+}
+
+async function sendAudioFormatPrompt(sock, from, replyToMsg, videoItem, audioQualities) {
+  const aLines = audioQualities
+    .map((a, i) => `*${i + 1}.* ${a.label} — \`${a.sizeText}\``)
+    .join('\n');
+
+  const text =
+    `╭━━〔 *🎵 AUDIO OPTIONS* 〕━━╮\n` +
+    `┃ 📌 *Title:* ${videoItem.title}\n` +
+    `┃ ⏱️ *Duration:* ${videoItem.duration || 'N/A'}\n` +
+    `╰━━━━━━━━━━━━━━━━━━━━━━━━━╯\n\n` +
+    `*Available Audio Qualities & Sizes:*\n${aLines}\n\n` +
+    `*How do you want the audio? (Reply to this message)*\n` +
+    `*1.* 🎧 *Normal MP3 Audio* (Play in chat)\n` +
+    `*2.* 📁 *Document Audio* (Send as file)\n\n` +
+    `_Reply \`1\` for Normal MP3 or \`2\` for Document Audio_${FOOTER}`;
+
+  const sent = await sock.sendMessage(from, { text }, { quoted: replyToMsg });
+  if (sent?.key?.id) {
+    audioFormatStageCache.set(sent.key.id, {
+      videoItem,
+      audioQualities,
+      createdAt: Date.now()
+    });
+  }
+  await reactMsg(sock, from, replyToMsg, '🎧');
 }
 
 export default {
   yt: {
     name: 'yt',
     category: 'Media',
-    description: 'Search YouTube & pick/download (.yt [1-5] <query>)',
+    description: 'Interactive YouTube search & number-reply downloader with reactions',
     run: async ({ sock, from, msg, args, sendBrandReply }) => {
-      const { pickIndex, query } = parsePickAndQuery(args);
-
+      const query = args.join(' ').trim();
       if (!query) {
+        await reactMsg(sock, from, msg, '⚠️');
         return sendBrandReply(
           sock,
           from,
           msg,
-          `⚠️ *Usage:*\n• \`.yt song name\` (search list)\n• \`.yt 2 song name\` (pick #2 & download)\n• \`.yt https://youtu.be/... \``,
+          `⚠️ *Usage:* \`.yt <song or video name>\`\n_Then reply \`1\`–\`5\` to pick from the list!_${FOOTER}`,
           { withImage: true }
         );
       }
 
-      await sendBrandReply(sock, from, msg, `🔍 *Searching YouTube:* \`${query}\`...`, {
-        withImage: false
-      });
+      await reactMsg(sock, from, msg, '🔍');
 
       const isDirectUrl = /^https?:\/\/(www\.)?(youtube\.com|youtu\.be)\//i.test(query);
-      const videos = isDirectUrl
-        ? [{ title: 'Direct YouTube Link', duration: 'N/A', views: '', url: query }]
-        : await searchYouTubeNoPkg(query);
-
-      if (!videos.length) {
-        return sendBrandReply(sock, from, msg, `❌ No results found for \`${query}\`.`, {
-          withImage: true
+      if (isDirectUrl) {
+        const vidIdMatch = query.match(/(?:v=|youtu\.be\/)([a-zA-Z0-9_-]{11})/);
+        const id = vidIdMatch ? vidIdMatch[1] : '';
+        await sendTypeChoice(sock, from, msg, {
+          id,
+          title: 'YouTube Video',
+          duration: 'N/A',
+          views: '',
+          url: query,
+          thumbUrl: id ? `https://i.ytimg.com/vi/${id}/hqdefault.jpg` : ''
         });
+        return;
+      }
+
+      const videos = await searchYouTubeNoPkg(query);
+      if (!videos.length) {
+        await reactMsg(sock, from, msg, '❌');
+        return sendBrandReply(
+          sock,
+          from,
+          msg,
+          `❌ No YouTube results found for \`${query}\`.${FOOTER}`,
+          { withImage: true }
+        );
       }
 
       const sliceList = videos.slice(0, 5);
-      const safeIdx = Math.min(pickIndex, sliceList.length - 1);
-      const chosen = sliceList[safeIdx];
-
       const listText = sliceList
-        .map((v, idx) => {
-          const mark = idx === safeIdx ? '👉 ' : '';
-          return (
-            `${mark}*${idx + 1}.* ${v.title}\n` +
-            `    ⏱️ ${v.duration}${v.views ? ` | 👁️ ${v.views}` : ''}\n` +
-            `    🔗 ${v.url}`
-          );
-        })
+        .map(
+          (v, idx) =>
+            `*${idx + 1}.* ${v.title}\n` +
+            `    ⏱️ ${v.duration}${v.views ? ` | 👁️ ${v.views}` : ''}`
+        )
         .join('\n\n');
 
       const sentList = await sendBrandReply(
@@ -217,91 +387,242 @@ export default {
         msg,
         `╭━━〔 *🎬 YOUTUBE SEARCH* 〕━━╮\n` +
           `┃ 🔎 *Query:* ${query}\n` +
-          `┃ 🎯 *Selected:* #${safeIdx + 1}\n` +
           `╰━━━━━━━━━━━━━━━━━━━━━━━━━╯\n\n` +
           `${listText}\n\n` +
-          `⏳ _Downloading #${safeIdx + 1}:_ *${chosen.title}*...`,
+          `🔢 *Reply to this message with \`1\`–\`5\` to select!_${FOOTER}`,
         { withImage: true }
       );
 
       if (sentList?.key?.id) {
-        ytSearchCache.set(sentList.key.id, { videos: sliceList, time: Date.now() });
+        searchStageCache.set(sentList.key.id, {
+          videos: sliceList,
+          createdAt: Date.now()
+        });
       }
-
-      const dl = await fetchYouTubeMedia(chosen.url, 'mp4');
-      if (dl.ok) {
-        await sock.sendMessage(
-          from,
-          {
-            video: dl.buffer,
-            mimetype: 'video/mp4',
-            caption: `🎬 *${chosen.title}*\n⏱️ *Duration:* ${chosen.duration}${FOOTER}`
-          },
-          { quoted: msg }
-        );
-      } else {
-        await sendBrandReply(
-          sock,
-          from,
-          msg,
-          `⚠️ *Cloud server blocked/timed out direct video download.*\n\n` +
-            `🎬 *Selected:* ${chosen.title}\n` +
-            `🔗 *Link:* ${chosen.url}`,
-          { withImage: true }
-        );
-      }
+      await reactMsg(sock, from, msg, '📋');
     }
   },
 
-  // Search list message එකට reply කරලා `1`..`5` ගහන අයට fallback command
-  ytdl: {
-    name: 'ytdl',
+  ytreply: {
+    name: 'ytreply',
     category: 'Media',
-    description: 'Download picked item (.ytdl <1-5>)',
+    description: 'Handle number replies for YT interactive stages with reactions',
     run: async ({ sock, from, msg, args, sendBrandReply }) => {
-      const pick = Number(args[0]);
-      const quotedId =
-        msg?.message?.extendedTextMessage?.contextInfo?.stanzaId || null;
+      const quotedId = getQuotedId(msg);
+      const rawText = args.join(' ').trim() || getIncomingText(msg);
+      if (!quotedId || !rawText) return false;
 
-      const cached =
-        (quotedId && ytSearchCache.get(quotedId)) ||
-        Array.from(ytSearchCache.values()).pop();
-
-      if (!cached || !Array.isArray(cached.videos) || !pick || pick < 1 || pick > cached.videos.length) {
-        return sendBrandReply(
-          sock,
-          from,
-          msg,
-          `⚠️ *Usage:* Reply to a \`.yt\` search list with \`.ytdl 1\` (or use \`.yt 1 song name\`).`,
-          { withImage: true }
-        );
+      // Stage 1: Search list reply (1..5)
+      if (searchStageCache.has(quotedId)) {
+        const pick = Number(rawText.trim());
+        const stage = searchStageCache.get(quotedId);
+        if (!pick || pick < 1 || pick > stage.videos.length) {
+          await reactMsg(sock, from, msg, '⚠️');
+          await sendBrandReply(
+            sock,
+            from,
+            msg,
+            `⚠️ Please reply with a valid number between \`1\` and \`${stage.videos.length}\`.${FOOTER}`,
+            { withImage: false }
+          );
+          return true;
+        }
+        const chosen = stage.videos[pick - 1];
+        await sendTypeChoice(sock, from, msg, chosen);
+        return true;
       }
 
-      const chosen = cached.videos[pick - 1];
-      await sendBrandReply(sock, from, msg, `⏳ *Downloading #${pick}:* *${chosen.title}*...`, {
-        withImage: false
-      });
-
-      const dl = await fetchYouTubeMedia(chosen.url, 'mp4');
-      if (dl.ok) {
-        await sock.sendMessage(
-          from,
-          {
-            video: dl.buffer,
-            mimetype: 'video/mp4',
-            caption: `🎬 *${chosen.title}*${FOOTER}`
-          },
-          { quoted: msg }
-        );
-      } else {
+      // Stage 2: Type choice reply (1 = Video, 2 = Audio)
+      if (typeStageCache.has(quotedId)) {
+        const pick = Number(rawText.trim());
+        const stage = typeStageCache.get(quotedId);
+        if (pick === 1) {
+          await sendVideoQualityAndModePrompt(
+            sock,
+            from,
+            msg,
+            stage.videoItem,
+            stage.sizes.video
+          );
+          return true;
+        }
+        if (pick === 2) {
+          await sendAudioFormatPrompt(
+            sock,
+            from,
+            msg,
+            stage.videoItem,
+            stage.sizes.audio
+          );
+          return true;
+        }
+        await reactMsg(sock, from, msg, '⚠️');
         await sendBrandReply(
           sock,
           from,
           msg,
-          `⚠️ *Direct download unavailable on this server right now.*\n🔗 ${chosen.url}`,
-          { withImage: true }
+          `⚠️ Reply \`1\` for *Video* or \`2\` for *Audio*.${FOOTER}`,
+          { withImage: false }
         );
+        return true;
       }
+
+      // Stage 3A: Video delivery mode (1 = Normal Video, 2 = Document Video)
+      if (videoFormatStageCache.has(quotedId)) {
+        const parts = rawText.trim().split(/\s+/);
+        const modePick = Number(parts[0]);
+        const qCode = parts[1] || '720';
+        const stage = videoFormatStageCache.get(quotedId);
+
+        if (modePick !== 1 && modePick !== 2) {
+          await reactMsg(sock, from, msg, '⚠️');
+          await sendBrandReply(
+            sock,
+            from,
+            msg,
+            `⚠️ Reply \`1\` for *Normal Video* or \`2\` for *Document Video*.${FOOTER}`,
+            { withImage: false }
+          );
+          return true;
+        }
+
+        const asDocument = modePick === 2;
+        const chosenQ =
+          stage.videoQualities.find((q) => q.quality === qCode) || stage.videoQualities[1];
+
+        await reactMsg(sock, from, msg, '⏳');
+        await sendBrandReply(
+          sock,
+          from,
+          msg,
+          `⏳ *Preparing ${asDocument ? 'Document Video' : 'Normal Video'} (${chosenQ.label}, ${chosenQ.sizeText})...*\n` +
+            `📌 *${stage.videoItem.title}*`,
+          { withImage: false }
+        );
+
+        const dl = await fetchYouTubeMedia(stage.videoItem.url, 'mp4', chosenQ.quality);
+        if (dl.ok) {
+          const safeTitle = (stage.videoItem.title || 'video').replace(/[\\/:*?"<>|]/g, '_');
+          if (asDocument) {
+            await sock.sendMessage(
+              from,
+              {
+                document: dl.buffer,
+                mimetype: 'video/mp4',
+                fileName: `${safeTitle} (${chosenQ.quality}p).mp4`,
+                caption: `📄 *${stage.videoItem.title}*\n🎞️ *Quality:* ${chosenQ.label}\n📦 *Size:* ${dl.exactSize}${FOOTER}`
+              },
+              { quoted: msg }
+            );
+          } else {
+            await sock.sendMessage(
+              from,
+              {
+                video: dl.buffer,
+                mimetype: 'video/mp4',
+                caption: `🎬 *${stage.videoItem.title}*\n🎞️ *Quality:* ${chosenQ.label}\n📦 *Size:* ${dl.exactSize}${FOOTER}`
+              },
+              { quoted: msg }
+            );
+          }
+          await reactMsg(sock, from, msg, '✅');
+        } else {
+          await reactMsg(sock, from, msg, '⚠️');
+          await sendBrandReply(
+            sock,
+            from,
+            msg,
+            `⚠️ *Direct video download is currently blocked/unavailable on this cloud server.*\n\n` +
+              `📌 *Title:* ${stage.videoItem.title}\n` +
+              `🎞️ *Requested:* ${chosenQ.label} (${asDocument ? 'Document' : 'Normal Video'})\n` +
+              `📦 *Est. Size:* ${chosenQ.sizeText}\n` +
+              `🔗 *Link:* ${stage.videoItem.url}${FOOTER}`,
+            { withImage: true }
+          );
+        }
+        return true;
+      }
+
+      // Stage 3B: Audio delivery mode (1 = Normal MP3, 2 = Document Audio)
+      if (audioFormatStageCache.has(quotedId)) {
+        const modePick = Number(rawText.trim());
+        const stage = audioFormatStageCache.get(quotedId);
+        const topAudio = stage.audioQualities[0];
+
+        if (modePick !== 1 && modePick !== 2) {
+          await reactMsg(sock, from, msg, '⚠️');
+          await sendBrandReply(
+            sock,
+            from,
+            msg,
+            `⚠️ Reply \`1\` for *Normal MP3* or \`2\` for *Document Audio*.${FOOTER}`,
+            { withImage: false }
+          );
+          return true;
+        }
+
+        const asDocument = modePick === 2;
+        await reactMsg(sock, from, msg, '⏳');
+        await sendBrandReply(
+          sock,
+          from,
+          msg,
+          `⏳ *Preparing ${asDocument ? 'Document Audio' : 'Normal MP3'} (${topAudio.sizeText})...*\n` +
+            `📌 *${stage.videoItem.title}*`,
+          { withImage: false }
+        );
+
+        const dl = await fetchYouTubeMedia(stage.videoItem.url, 'mp3');
+        if (dl.ok) {
+          const safeTitle = (stage.videoItem.title || 'audio').replace(/[\\/:*?"<>|]/g, '_');
+          if (asDocument) {
+            await sock.sendMessage(
+              from,
+              {
+                document: dl.buffer,
+                mimetype: 'audio/mpeg',
+                fileName: `${safeTitle}.mp3`,
+                caption: `📁 *${stage.videoItem.title}*\n📦 *Size:* ${dl.exactSize}${FOOTER}`
+              },
+              { quoted: msg }
+            );
+          } else {
+            await sock.sendMessage(
+              from,
+              {
+                audio: dl.buffer,
+                mimetype: 'audio/mpeg',
+                ptt: false
+              },
+              { quoted: msg }
+            );
+            await sendBrandReply(
+              sock,
+              from,
+              msg,
+              `🎵 *${stage.videoItem.title}*\n📦 *Size:* ${dl.exactSize}${FOOTER}`,
+              { withImage: true }
+            );
+          }
+          await reactMsg(sock, from, msg, '✅');
+        } else {
+          await reactMsg(sock, from, msg, '⚠️');
+          await sendBrandReply(
+            sock,
+            from,
+            msg,
+            `⚠️ *Direct audio download is currently blocked/unavailable on this cloud server.*\n\n` +
+              `📌 *Title:* ${stage.videoItem.title}\n` +
+              `🎧 *Format:* ${asDocument ? 'Document Audio' : 'Normal MP3'}\n` +
+              `📦 *Est. Size:* ${topAudio.sizeText}\n` +
+              `🔗 *Link:* ${stage.videoItem.url}${FOOTER}`,
+            { withImage: true }
+          );
+        }
+        return true;
+      }
+
+      return false;
     }
   }
 };
