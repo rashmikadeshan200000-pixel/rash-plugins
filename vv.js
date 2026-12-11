@@ -2,7 +2,7 @@ import { downloadContentFromMessage } from '@whiskeysockets/baileys';
 
 const FOOTER = '\n\n*Rash MD💋*';
 
-const messageStore = new Map();
+export const messageStore = new Map();
 const MAX_STORE_SIZE = 3000;
 
 const processedEventIds = new Set();
@@ -53,13 +53,13 @@ async function sendToOwnerInbox(sock, payload) {
       const sent = await sock.sendMessage(target, payload);
       if (sent?.key?.id) return sent;
     } catch {
-      // try next JID format
+      // try next target format
     }
   }
   return null;
 }
 
-function storeIncomingMessage(msg) {
+export function storeIncomingMessage(msg) {
   const id = msg?.key?.id;
   if (!id || !msg?.message) return;
 
@@ -72,6 +72,11 @@ function storeIncomingMessage(msg) {
     msg,
     savedAt: Date.now()
   });
+}
+
+export function getStoredMessageById(id) {
+  if (!id) return null;
+  return messageStore.get(id)?.msg || null;
 }
 
 async function react(sock, jid, msg, emoji) {
@@ -205,7 +210,6 @@ function findBestStoredMediaMessage(chatJid, stanzaId) {
     return messageStore.get(stanzaId).msg;
   }
 
-  // Fallback: look for most recent stored media message in the same chat
   const entries = Array.from(messageStore.values()).reverse();
   for (const item of entries) {
     const m = item?.msg;
@@ -298,7 +302,7 @@ async function downloadMediaToBuffer(descriptor) {
   const thumbBuf = extractThumbnailBuffer(payload);
   if (thumbBuf) return thumbBuf;
 
-  throw new Error('Media payload missing url/directPath in quoted message');
+  return null;
 }
 
 async function deliverMediaToTarget(sock, targetJid, descriptor, buffer, captionText = '', quotedMsg = null) {
@@ -382,47 +386,49 @@ async function handleDeletedTarget({ sock, chatJid, deletedId, actorJid }) {
     if (mediaDesc) {
       const buf = await downloadMediaToBuffer(mediaDesc);
       const fullCap = `${header}${textBody ? `\n📝 *Caption:* ${textBody}` : ''}${FOOTER}`;
-      if (mediaDesc.mediaType === 'image') {
+      if (buf && buf.length > 0) {
+        if (mediaDesc.mediaType === 'image') {
+          await sendToOwnerInbox(sock, {
+            image: buf,
+            mimetype: mediaDesc.mimetype,
+            caption: fullCap,
+            mentions: [senderJid]
+          });
+        } else if (mediaDesc.mediaType === 'video') {
+          await sendToOwnerInbox(sock, {
+            video: buf,
+            mimetype: mediaDesc.mimetype,
+            caption: fullCap,
+            mentions: [senderJid]
+          });
+        } else if (mediaDesc.mediaType === 'audio') {
+          await sendToOwnerInbox(sock, {
+            audio: buf,
+            mimetype: mediaDesc.mimetype,
+            ptt: mediaDesc.ptt
+          });
+          await sendToOwnerInbox(sock, {
+            text: fullCap,
+            mentions: [senderJid]
+          });
+        } else {
+          await sendToOwnerInbox(sock, {
+            document: buf,
+            mimetype: mediaDesc.mimetype,
+            fileName: mediaDesc.fileName,
+            caption: fullCap,
+            mentions: [senderJid]
+          });
+        }
+      } else if (textBody) {
         await sendToOwnerInbox(sock, {
-          image: buf,
-          mimetype: mediaDesc.mimetype,
-          caption: fullCap,
-          mentions: [senderJid]
-        });
-      } else if (mediaDesc.mediaType === 'video') {
-        await sendToOwnerInbox(sock, {
-          video: buf,
-          mimetype: mediaDesc.mimetype,
-          caption: fullCap,
-          mentions: [senderJid]
-        });
-      } else if (mediaDesc.mediaType === 'audio') {
-        await sendToOwnerInbox(sock, {
-          audio: buf,
-          mimetype: mediaDesc.mimetype,
-          ptt: mediaDesc.ptt
-        });
-        await sendToOwnerInbox(sock, {
-          text: fullCap,
-          mentions: [senderJid]
-        });
-      } else {
-        await sendToOwnerInbox(sock, {
-          document: buf,
-          mimetype: mediaDesc.mimetype,
-          fileName: mediaDesc.fileName,
-          caption: fullCap,
+          text: `${fullCap}\n📝 *Deleted Text:* ${textBody}`,
           mentions: [senderJid]
         });
       }
     } else if (textBody) {
       await sendToOwnerInbox(sock, {
         text: `${header}\n📝 *Deleted Message:*\n${textBody}${FOOTER}`,
-        mentions: [senderJid]
-      });
-    } else {
-      await sendToOwnerInbox(sock, {
-        text: `${header}\n📝 *Deleted Message:* [Unsupported / Empty content]${FOOTER}`,
         mentions: [senderJid]
       });
     }
@@ -472,38 +478,40 @@ async function processIncomingVvMessage({ sock, msg }) {
 
       try {
         const buf = await downloadMediaToBuffer(mediaDesc);
-        if (mediaDesc.mediaType === 'image') {
-          await sendToOwnerInbox(sock, {
-            image: buf,
-            mimetype: mediaDesc.mimetype,
-            caption: voHeader,
-            mentions: [senderJid]
-          });
-        } else if (mediaDesc.mediaType === 'video') {
-          await sendToOwnerInbox(sock, {
-            video: buf,
-            mimetype: mediaDesc.mimetype,
-            caption: voHeader,
-            mentions: [senderJid]
-          });
-        } else if (mediaDesc.mediaType === 'audio') {
-          await sendToOwnerInbox(sock, {
-            audio: buf,
-            mimetype: mediaDesc.mimetype,
-            ptt: mediaDesc.ptt
-          });
-          await sendToOwnerInbox(sock, {
-            text: voHeader,
-            mentions: [senderJid]
-          });
-        } else {
-          await sendToOwnerInbox(sock, {
-            document: buf,
-            mimetype: mediaDesc.mimetype,
-            fileName: mediaDesc.fileName,
-            caption: voHeader,
-            mentions: [senderJid]
-          });
+        if (buf && buf.length > 0) {
+          if (mediaDesc.mediaType === 'image') {
+            await sendToOwnerInbox(sock, {
+              image: buf,
+              mimetype: mediaDesc.mimetype,
+              caption: voHeader,
+              mentions: [senderJid]
+            });
+          } else if (mediaDesc.mediaType === 'video') {
+            await sendToOwnerInbox(sock, {
+              video: buf,
+              mimetype: mediaDesc.mimetype,
+              caption: voHeader,
+              mentions: [senderJid]
+            });
+          } else if (mediaDesc.mediaType === 'audio') {
+            await sendToOwnerInbox(sock, {
+              audio: buf,
+              mimetype: mediaDesc.mimetype,
+              ptt: mediaDesc.ptt
+            });
+            await sendToOwnerInbox(sock, {
+              text: voHeader,
+              mentions: [senderJid]
+            });
+          } else {
+            await sendToOwnerInbox(sock, {
+              document: buf,
+              mimetype: mediaDesc.mimetype,
+              fileName: mediaDesc.fileName,
+              caption: voHeader,
+              mentions: [senderJid]
+            });
+          }
         }
       } catch {
         // ignore view-once auto-forward error
@@ -582,7 +590,14 @@ export default {
       try {
         const buf = await downloadMediaToBuffer(mediaDesc);
         if (!buf || !buf.length) {
-          throw new Error('Could not download media buffer.');
+          await react(sock, from, msg, 'ℹ️');
+          return sendCleanText(
+            sock,
+            from,
+            msg,
+            sendBrandReply,
+            `ℹ️ WhatsApp did not include media URL/path in this quote (or it was already opened). Check your *Owner Inbox* for auto-captured View Once media.`
+          );
         }
 
         await deliverMediaToTarget(sock, from, mediaDesc, buf, '', msg);
@@ -594,7 +609,7 @@ export default {
           from,
           msg,
           sendBrandReply,
-          `⚠️ *Failed to send media:* \`${err?.message || 'Unknown error'}\``
+          `⚠️ *Could not resend media:* \`${err?.message || 'Media link unavailable'}\``
         );
       }
     },
