@@ -26,7 +26,7 @@ async function runTriple({ sock, from, msg, args, sendBrandReply }) {
         sock,
         from,
         msg,
-        `⚠️ *Usage:* \`.triple [1-50] <message>\`\nExample: \`.bug 50 Love💗\``,
+        `⚠️ *Usage:* \`.triple [1-50] <message>\`\nExample: \`.bug1 Love💗\``,
         sendBrandReply
       );
     }
@@ -52,7 +52,7 @@ async function runTriple({ sock, from, msg, args, sendBrandReply }) {
 
 export default {
   triple: {
-    name: 'bug 50',
+    name: 'bug1',
     category: 'Fun & Utility',
     description: 'Send up to 50 messages with a short delay (.triple [1-50] [text])',
     run: runbug 50
