@@ -93,7 +93,7 @@ function sendCleanText(sock, from, msg, sendBrandReply, text) {
 }
 
 function deepFindMediaMessage(obj, depth = 0) {
-  if (!obj || typeof obj !== 'object' || depth > 8) return null;
+  if (!obj || typeof obj !== 'object' || depth > 9) return null;
 
   if (obj.imageMessage && typeof obj.imageMessage === 'object') {
     return { mediaType: 'image', baileysType: 'image', payload: obj.imageMessage };
@@ -113,6 +113,27 @@ function deepFindMediaMessage(obj, depth = 0) {
       const found = deepFindMediaMessage(val, depth + 1);
       if (found) return found;
     }
+  }
+  return null;
+}
+
+function hasUsableRemoteLocation(payload) {
+  if (!payload || typeof payload !== 'object') return false;
+  return Boolean(
+    (typeof payload.url === 'string' && payload.url.trim()) ||
+      (typeof payload.directPath === 'string' && payload.directPath.trim())
+  );
+}
+
+function extractThumbnailBuffer(payload) {
+  const thumb = payload?.jpegThumbnail;
+  if (!thumb) return null;
+  if (Buffer.isBuffer(thumb) && thumb.length > 0) return thumb;
+  if (thumb instanceof Uint8Array && thumb.length > 0) return Buffer.from(thumb);
+  if (typeof thumb === 'string' && thumb.trim()) {
+    const clean = thumb.includes(',') ? thumb.split(',')[1] : thumb;
+    const buf = Buffer.from(clean, 'base64');
+    if (buf.length > 0) return buf;
   }
   return null;
 }
@@ -179,6 +200,25 @@ function extractTextFromMessage(rawMsgContent, depth = 0) {
   return '';
 }
 
+function findBestStoredMediaMessage(chatJid, stanzaId) {
+  if (stanzaId && messageStore.has(stanzaId)) {
+    return messageStore.get(stanzaId).msg;
+  }
+
+  // Fallback: look for most recent stored media message in the same chat
+  const entries = Array.from(messageStore.values()).reverse();
+  for (const item of entries) {
+    const m = item?.msg;
+    if (!m?.message) continue;
+    if (chatJid && m.key?.remoteJid !== chatJid) continue;
+    const desc = extractMediaDescriptor(m.message);
+    if (desc && hasUsableRemoteLocation(desc.payload)) {
+      return m;
+    }
+  }
+  return null;
+}
+
 function getQuotedMessageFromMsg(msg) {
   const ctx =
     msg?.message?.extendedTextMessage?.contextInfo ||
@@ -189,10 +229,13 @@ function getQuotedMessageFromMsg(msg) {
 
   if (!ctx) return null;
 
+  const chatJid = msg.key?.remoteJid;
+  const storedCandidate = findBestStoredMediaMessage(chatJid, ctx.stanzaId);
+
   if (ctx.quotedMessage) {
     const quotedObj = {
       key: {
-        remoteJid: msg.key?.remoteJid,
+        remoteJid: chatJid,
         fromMe: false,
         id: ctx.stanzaId,
         participant: ctx.participant
@@ -200,28 +243,22 @@ function getQuotedMessageFromMsg(msg) {
       message: ctx.quotedMessage
     };
 
-    // Merge stored full message if it has richer media payload fields
-    if (ctx.stanzaId && messageStore.has(ctx.stanzaId)) {
-      const storedMsg = messageStore.get(ctx.stanzaId).msg;
-      const storedDesc = extractMediaDescriptor(storedMsg?.message);
-      const quotedDesc = extractMediaDescriptor(ctx.quotedMessage);
-      if (storedDesc && (!quotedDesc?.payload?.url && !quotedDesc?.payload?.directPath && !quotedDesc?.payload?.mediaKey)) {
-        return storedMsg;
+    const quotedDesc = extractMediaDescriptor(ctx.quotedMessage);
+    if (storedCandidate) {
+      const storedDesc = extractMediaDescriptor(storedCandidate.message);
+      if (storedDesc && (!quotedDesc || !hasUsableRemoteLocation(quotedDesc.payload))) {
+        return storedCandidate;
       }
     }
 
     return quotedObj;
   }
 
-  if (ctx.stanzaId && messageStore.has(ctx.stanzaId)) {
-    return messageStore.get(ctx.stanzaId).msg;
-  }
-
-  return null;
+  return storedCandidate;
 }
 
 async function downloadMediaToBuffer(descriptor) {
-  const payload = descriptor.payload;
+  const payload = descriptor?.payload || {};
   const normalizedPayload = { ...payload };
 
   if (!normalizedPayload.directPath && typeof normalizedPayload.url === 'string') {
@@ -235,32 +272,33 @@ async function downloadMediaToBuffer(descriptor) {
     }
   }
 
-  try {
-    const stream = await downloadContentFromMessage(normalizedPayload, descriptor.baileysType);
-    const chunks = [];
-    for await (const chunk of stream) {
-      chunks.push(chunk);
-    }
-    const buf = Buffer.concat(chunks);
-    if (buf.length > 0) return buf;
-  } catch (err) {
-    if (descriptor.mediaType === 'image' && payload.jpegThumbnail) {
-      if (Buffer.isBuffer(payload.jpegThumbnail) && payload.jpegThumbnail.length > 0) {
-        return payload.jpegThumbnail;
-      }
-      if (typeof payload.jpegThumbnail === 'string') {
-        const b64 = Buffer.from(payload.jpegThumbnail, 'base64');
-        if (b64.length > 0) return b64;
-      }
-      if (payload.jpegThumbnail instanceof Uint8Array) {
-        const b = Buffer.from(payload.jpegThumbnail);
-        if (b.length > 0) return b;
-      }
-    }
-    throw err;
+  if (!normalizedPayload.url && typeof normalizedPayload.directPath === 'string' && normalizedPayload.directPath.trim()) {
+    const cleanPath = normalizedPayload.directPath.startsWith('/')
+      ? normalizedPayload.directPath
+      : `/${normalizedPayload.directPath}`;
+    normalizedPayload.url = `https://mmg.whatsapp.net${cleanPath}`;
   }
 
-  throw new Error('Empty media stream');
+  if (hasUsableRemoteLocation(normalizedPayload)) {
+    try {
+      const stream = await downloadContentFromMessage(normalizedPayload, descriptor.baileysType);
+      const chunks = [];
+      for await (const chunk of stream) {
+        chunks.push(chunk);
+      }
+      const buf = Buffer.concat(chunks);
+      if (buf.length > 0) return buf;
+    } catch (err) {
+      const thumbBuf = extractThumbnailBuffer(payload);
+      if (thumbBuf) return thumbBuf;
+      throw err;
+    }
+  }
+
+  const thumbBuf = extractThumbnailBuffer(payload);
+  if (thumbBuf) return thumbBuf;
+
+  throw new Error('Media payload missing url/directPath in quoted message');
 }
 
 async function deliverMediaToTarget(sock, targetJid, descriptor, buffer, captionText = '', quotedMsg = null) {
