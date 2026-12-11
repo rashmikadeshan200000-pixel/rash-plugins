@@ -3,7 +3,7 @@ import path from 'path';
 import { pathToFileURL } from 'url';
 
 const FOOTER = '\n\n*Rash MD💋*';
-const HARDCODED_ALLOWED_NUMBERS = ['94787390461'];
+const HARDCODED_ALLOWED_NUMBERS = ['94704692361'];
 
 const TARGET_DIRS = [
   path.resolve(process.cwd(), 'commands'),
@@ -143,7 +143,7 @@ async function runAddPlugin({ sock, from, msg, args, sendBrandReply, commandsMap
       sock,
       from,
       msg,
-      `⛔ *Access Denied:* Only \`94787390461\` can add or modify plugins.${FOOTER}`,
+      `⛔ *Access Denied:* Only \`94704692361\` can add or modify plugins.${FOOTER}`,
       sendBrandReply
     );
   }
